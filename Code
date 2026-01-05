@@ -1,0 +1,1536 @@
+####Figure 1####
+set.seed(20)
+
+# ============================================================
+# Single-cell RNA-seq Analysis of HCC Tumor Microenvironment
+# ============================================================
+
+# Load required libraries
+library(Seurat)
+library(dplyr)
+library(ggplot2)
+library(patchwork)
+library(cowplot)
+library(ComplexHeatmap)
+library(circlize)
+library(Nebulosa)
+library(infercnv)
+library(SCpubr)
+
+# ======================
+# 1. DATA LOADING & PREPROCESSING
+# ======================
+
+# Load pre-processed scRNA-seq data
+load("~/HCC_scRNA_Harmony_clean.Rdata")
+
+# Basic preprocessing: normalization, variable feature selection, scaling, PCA
+scRNA_T <- NormalizeData(scRNA_T) %>% 
+  FindVariableFeatures() %>% 
+  ScaleData() %>% 
+  RunPCA(verbose = FALSE)
+
+# Check tissue distribution
+table(scRNA_T@meta.data$Tissue)
+
+# ======================
+# 2. BATCH CORRECTION & DIMENSIONALITY REDUCTION
+# ======================
+
+# Run Harmony for batch correction across tissues
+scRNA_T <- RunHarmony(scRNA_T, group.by.vars = "Tissue")
+
+# Find neighbors and clusters using Harmony embeddings
+scRNA_T <- FindNeighbors(scRNA_T, reduction = "harmony", dims = 1:40)
+scRNA_T <- FindClusters(scRNA_T, resolution = 0.1)
+
+# Run UMAP and t-SNE using Harmony embeddings
+scRNA_T <- RunUMAP(scRNA_T, reduction = "harmony", dims = 1:40)
+scRNA_T <- RunTSNE(scRNA_T, reduction = "harmony", dims = 1:40)
+
+# ======================
+# 3. CLUSTER ANNOTATION
+# ======================
+
+# Visualize clusters
+DimPlot(scRNA_T, reduction = "umap", label = TRUE)
+
+# Check immune cell marker (PTPRC - CD45)
+FeaturePlot(scRNA_T, features = "PTPRC")
+
+# Define marker genes for different cell types
+# Endothelial cells
+FeaturePlot(scRNA_T, features = c("PECAM1", "CDH5"))
+# Epithelial/Tumor cells
+FeaturePlot(scRNA_T, features = c("EPCAM", "KRT19", "PROM1", "ALDH1A1", "CD24"))
+# T cells
+FeaturePlot(scRNA_T, features = c("CD3D", "CD3E", "CD8A"))
+# Hepatic stellate cells / Fibroblasts
+FeaturePlot(scRNA_T, features = c("ACTA2", "PDGFRB"))
+# B cells
+FeaturePlot(scRNA_T, features = c("CD19", "CD79A", "MS4A1"))
+# Plasma cells
+FeaturePlot(scRNA_T, features = c("IGHG1", "MZB1"))
+# Monocytes and macrophages
+FeaturePlot(scRNA_T, features = c("CD68", "CD163", "CD14"))
+# NK cells
+FeaturePlot(scRNA_T, features = c("FGFBP2", "FCG3RA", "CX3CR1"))
+
+# Annotate clusters based on marker expression
+scRNA_T$annotation <- ""
+scRNA_T$annotation[scRNA_T$seurat_clusters %in% c(0, 4, 5, 8)] <- "T Cells"
+scRNA_T$annotation[scRNA_T$seurat_clusters %in% c(2, 10)] <- "Myeloid Cells"
+scRNA_T$annotation[scRNA_T$seurat_clusters == 3] <- "Endothelial cells"
+scRNA_T$annotation[scRNA_T$seurat_clusters == 1] <- "Tumor cells"
+scRNA_T$annotation[scRNA_T$seurat_clusters == 6] <- "Fibroblasts"
+scRNA_T$annotation[scRNA_T$seurat_clusters %in% c(7, 9)] <- "B and Plasma Cells"
+
+# Save annotated object
+save(scRNA_T, file = "~/scRNA.Rdata")
+
+# ======================
+# 4. DIFFERENTIAL EXPRESSION ANALYSIS
+# ======================
+
+# Find marker genes for all clusters
+markers <- FindAllMarkers(
+  object = scRNA_T,
+  test.use = "wilcox",
+  only.pos = TRUE,
+  logfc.threshold = 0.25
+)
+
+# Filter and extract top markers
+all.markers <- markers %>% 
+  dplyr::select(gene, everything()) %>% 
+  subset(p_val < 0.05)
+
+top_10 <- all.markers %>% 
+  group_by(cluster) %>% 
+  top_n(n = 10, wt = avg_log2FC)
+
+# Format and display marker genes by cluster
+result <- all.markers %>%  
+  group_by(cluster) %>%  
+  summarise(genes = paste(gene, collapse = ",")) %>%  
+  mutate(output = paste("cluster", cluster, ":", genes)) %>%  
+  pull(output) %>%  
+  paste(collapse = "\n")
+cat(result)
+
+# ======================
+# 5. VISUALIZATION
+# ======================
+
+# Set identities to annotations for visualization
+Idents(scRNA_T) <- scRNA_T@meta.data$annotation
+
+# Define color scheme for cell types
+color_plot <- c(
+  "Fibroblasts" = "#E69F00",        # orange
+  "T Cells" = "#CC79A7",            # pink-purple
+  "B and Plasma Cells" = "#0072B2", # blue
+  "Endothelial cells" = "#009E73",  # green
+  "Myeloid Cells" = "#F0E442",      # yellow
+  "Tumor cells" = "#999999"         # gray
+)
+
+# Create UMAP plot with custom colors
+p5 <- do_DimPlot(scRNA_T, 
+                 colors.use = color_plot, 
+                 reduction = "umap",
+                 group.by = "annotation",
+                 label = FALSE)
+
+# Save UMAP plot
+ggsave(plot = p5, 
+       filename = "~/UMAP.pdf",
+       width = 10.47, height = 10.26)
+
+# Create density plots for key markers
+output_dir <- "~/marker/"
+if (!dir.exists(output_dir)) dir.create(output_dir)
+
+# Define white-blue color gradient
+whiteBlue <- c('#ece7f2', '#d0d1e6', '#a6bddb', '#74a9cf',
+               '#3690c0', '#0570b0', '#045a8d', '#023858')
+
+# List of key marker genes to visualize
+genes <- c("PECAM1", "SDC1", "PTPRC", "CD3D", "ACTA2", "CD79A", "IGHG1", "CD68")
+
+# Generate density plots for each gene
+for (gene in genes) {
+  # Density plot
+  p7 <- plot_density(scRNA_T, features = gene, reduction = "umap") +
+    xlab("") + ylab("") + ggtitle(gene) +
+    theme_cowplot() +
+    theme(axis.line = element_blank(),
+          axis.ticks = element_blank(),
+          axis.text = element_blank(),
+          legend.title = element_blank(),
+          plot.margin = unit(c(0, 0, 0, 0), "cm")) +
+    scale_color_gradientn(colours = whiteBlue)
+  
+  # Nebulosa plot
+  p8 <- do_NebulosaPlot(scRNA_T, features = gene, reduction = "umap") +
+    scale_color_gradientn(colours = whiteBlue)
+  
+  # Combine plots
+  combined_plot <- p7 | p8
+  
+  # Save combined plot
+  ggsave(filename = paste0(output_dir, gene, "_plot.pdf"),
+         plot = combined_plot,
+         width = 11.30, height = 6.45)
+}
+
+# Create violin plots for marker genes
+DefaultAssay(scRNA_T) <- "RNA"
+markers_vln <- c("PECAM1", "SDC1", "PTPRC", "CD3D", "ACTA2", "CD79A", "IGHG1", "CD68")
+
+# Define color palette
+my36colors <- c('#E5D2DD', '#53A85F', '#F1BB72', '#F3B1A0', '#D6E7A3', '#57C3F3', '#476D87',
+               '#E59CC4', '#AB3282', '#23452F', '#BD956A', '#585658',
+               '#9FA3A8', '#E0D4CA', '#5F3D69',  '#58A4C3', '#E4C755', '#F7F398',
+               '#AA9A59', '#E63863', '#E39A35', '#C1E6F3', '#6778AE', '#91D0BE', '#B53E2B',
+               '#712820', '#DCC1DD', '#CCE0F5',  '#CCC9E6', '#625D9E', '#68A180', '#3A6963',
+               '#968175')
+
+# Create violin plot
+vln_plot <- VlnPlot(scRNA_T, features = markers_vln,
+                    stacked = TRUE, pt.size = 0,
+                    cols = my36colors,
+                    direction = "horizontal",
+                    x.lab = '', y.lab = '') +
+  theme(axis.text.x = element_blank(),
+        axis.ticks.x = element_blank())
+
+# ======================
+# 6. COPY NUMBER VARIATION ANALYSIS (inferCNV)
+# ======================
+
+# Subset T cells and tumor cells for CNV analysis
+Idents(scRNA_T) <- scRNA_T@meta.data$annotation
+scRNA_sub <- subset(scRNA_T, idents = c('Tumor cells', 'T Cells'))
+
+# Prepare count matrix and annotation
+counts <- as.matrix(GetAssayData(scRNA_sub, slot = 'counts'))
+anno <- data.frame(Idents(scRNA_sub))
+gene_order <- "~/geneLocate.txt"
+
+# Set working directory for inferCNV output
+setwd("~/Fig1_scRNA/inferCNV/")
+
+# Create inferCNV object
+infercnv_obj <- CreateInfercnvObject(
+  raw_counts_matrix = counts,
+  annotations_file = anno,
+  delim = "\t",
+  gene_order_file = gene_order,
+  ref_group_names = c('T Cells')
+)
+
+# Run inferCNV analysis
+infercnv_obj <- infercnv::run(
+  infercnv_obj,
+  cutoff = 0.1,
+  out_dir = "inferCNV_output_T",
+  no_prelim_plot = TRUE,
+  cluster_by_groups = FALSE,
+  analysis_mode = "subclusters",
+  denoise = TRUE,
+  num_threads = 20,
+  hclust_method = "ward.D2",
+  HMM = FALSE,
+  plot_probabilities = TRUE,
+  write_expr_matrix = TRUE
+)
+
+# Plot CNV heatmap with custom colors
+custom_color_pal <- colorRampPalette(c("#2067AE", "white", "#B11F2B"))(100)
+infercnv::plot_cnv(
+  infercnv_obj,
+  output_filename = "inferCNV_heatmap",
+  output_format = "pdf",
+  custom_color_pal = custom_color_pal
+)
+
+# ======================
+# 7. CNV SCORE CALCULATION & VISUALIZATION
+# ======================
+
+# Extract expression data from inferCNV object
+expr <- infercnv_obj@expr.data
+
+# Calculate CNV score (mean squared deviation from diploid state)
+CNV_score <- as.data.frame(colMeans((expr - 1)^2))
+colnames(CNV_score) <- "CNV_score"
+CNV_score$cell_id <- rownames(CNV_score)
+
+# Add cell type annotations
+ref_idx <- c(infercnv_obj@reference_grouped_cell_indices$`T Cells`)
+obs_idx <- c(infercnv_obj@observation_grouped_cell_indices$`Tumor cells`)
+
+cell_anno <- data.frame(
+  cell_id = c(colnames(expr)[ref_idx], colnames(expr)[obs_idx]),
+  group = c(rep("T Cells", length(ref_idx)),
+            rep("Tumor cells", length(obs_idx))),
+  stringsAsFactors = FALSE
+)
+
+# Merge CNV scores with annotations
+CNV_score <- CNV_score %>%
+  inner_join(cell_anno, by = "cell_id") %>%
+  mutate(group = factor(group, levels = c("T Cells", "Tumor cells")))
+
+# Calculate summary statistics
+CNV_summary <- CNV_score %>%
+  group_by(group) %>%
+  summarise(
+    mean = mean(CNV_score),
+    median = median(CNV_score),
+    n = n()
+  )
+print(CNV_summary)
+
+# Statistical test for CNV score differences
+wilcox_res <- wilcox.test(CNV_score ~ group, data = CNV_score, exact = FALSE)
+print(wilcox_res)
+
+# Create violin plot for CNV scores
+p_cnv <- ggplot(CNV_score, aes(x = group, y = CNV_score, fill = group)) +
+  geom_violin(trim = FALSE, color = "black") +
+  geom_boxplot(width = 0.12, outlier.shape = NA, alpha = 0.65) +
+  stat_summary(fun = mean, geom = "point", shape = 23, size = 2.2,
+               fill = "white", color = "black") +
+  scale_fill_manual(values = c("T Cells" = "#00A0877F",
+                               "Tumor cells" = "#E64B357F")) +
+  labs(x = NULL, y = "CNV score") +
+  theme_bw() +
+  theme(
+    axis.text.x = element_text(colour = "black", size = 12),
+    axis.text.y = element_text(colour = "black", size = 10),
+    axis.title = element_text(color = "black", size = 12),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    legend.position = "none"
+  ) +
+  stat_summary(fun.data = "mean_sdl", fun.args = list(mult = 1),
+               geom = "pointrange", color = "black", size = 0.5)
+
+print(p_cnv)
+
+# ======================
+# 8. DOT PLOT FOR MARKER EXPRESSION
+# ======================
+
+# Define marker genes for dot plot
+gene_dot <- c(
+  "CD79A", "MS4A1", "IGHG1",                # B and Plasma Cells
+  "CD3D", "CD3E", "GZMA",                   # T Cells
+  "CD68", "CD163", "CD14",                  # Myeloid Cells
+  "APOA1", "APOH", "AMBP",                  # Tumor cells (hepatocyte markers)
+  "ACTA2", "PDGFRB", "COL1A1",              # Fibroblasts
+  "PECAM1", "CDH5", "FCN3"                  # Endothelial cells
+)
+
+# Create dot plot
+p_dot <- DotPlot(scRNA_T, features = gene_dot, group.by = "annotation") +
+  coord_flip()
+
+# Extract data for custom plotting
+exp <- p_dot$data
+
+# Reorder factors for better visualization
+ord <- c("B and Plasma Cells", "T Cells", "Myeloid Cells", 
+         "Tumor cells", "Fibroblasts", "Endothelial cells")
+
+exp$id <- factor(exp$id, levels = ord)
+exp$features.plot <- factor(exp$features.plot, levels = rev(gene_dot))
+
+# Create custom dot plot
+p2 <- ggplot(exp, aes(x = features.plot, y = id)) +
+  geom_point(aes(size = pct.exp, color = avg.exp.scaled)) +
+  theme_bw() +
+  theme(panel.grid = element_blank(),
+        axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5)) +
+  scale_color_gradientn(values = seq(0, 1, 0.2),
+                        colours = c('#6699CC', '#FFFF99', '#CC3333')) +
+  labs(x = NULL, y = NULL) +
+  guides(size = guide_legend(order = 3)) +
+  theme(legend.direction = "horizontal", legend.position = "bottom")
+
+# Save dot plot
+ggsave("scRNA_Dotplot.pdf", plot = p2, width = 11.49, height = 5.94)
+
+# ======================
+# END OF ANALYSIS
+# ======================
+
+# Load required libraries
+library(Seurat)
+library(clustree)
+library(SCpubr)
+library(Nebulosa)
+library(MySeuratWrappers)
+library(ggplot2)
+library(patchwork)
+library(cowplot)
+library(dplyr)
+
+# -----------------------------
+# 1. LOAD DATA
+# -----------------------------
+load("~/Endo.Rdata")
+
+# -----------------------------
+# 2. INITIAL PREPROCESSING & CLUSTERING (FIRST ROUND)
+# -----------------------------
+Endo <- NormalizeData(Endo) %>%
+  FindVariableFeatures() %>%
+  ScaleData() %>%
+  RunPCA(verbose = FALSE)
+
+# Integrate across tissues using Harmony
+Endo <- RunHarmony(Endo, group.by.vars = "Tissue")
+
+# Build KNN graph and cluster using Harmony-reduced dimensions
+Endo <- FindNeighbors(Endo, reduction = "harmony", dims = 1:40)
+Endo <- FindClusters(Endo, resolution = 0.1)
+
+# Visualize clustering stability across resolutions
+clustree(Endo@meta.data, prefix = "RNA_snn_res.")
+
+# Generate UMAP embedding based on Harmony-corrected PCA
+Endo <- RunUMAP(Endo, reduction = "harmony", dims = 1:40)
+
+# Plot UMAP with cluster labels
+DimPlot(Endo, reduction = "umap", label = TRUE)
+
+# Check expression of known marker (e.g., SRGN)
+FeaturePlot(Endo, features = "SRGN")
+
+# -----------------------------
+# 3. IDENTIFY CLUSTER-SPECIFIC MARKERS (FIRST ROUND)
+# -----------------------------
+markers <- FindAllMarkers(
+  object = Endo,
+  test.use = "wilcox",
+  only.pos = TRUE,
+  logfc.threshold = 0.25,
+  min.pct = 0.1
+)
+
+all.markers <- markers %>%
+  dplyr::select(gene, everything()) %>%
+  subset(p_val < 0.05)
+
+# Optional: print top markers per cluster
+top_10 <- all.markers %>%
+  group_by(cluster) %>%
+  top_n(n = 10, wt = avg_log2FC)
+
+# Print all significant markers by cluster (for record)
+result <- all.markers %>%
+  group_by(cluster) %>%
+  summarise(genes = paste(gene, collapse = ",")) %>%
+  mutate(output = paste("cluster", cluster, ":", genes)) %>%
+  pull(output) %>%
+  paste(collapse = "\n")
+cat(result)
+
+# -----------------------------
+# 4. FINAL ANNOTATION OF ENDOTHELIAL SUBTYPES
+# -----------------------------
+Idents(Endo) <- Endo@meta.data$annotation
+
+# Re-identify markers for final annotated clusters
+markers <- FindAllMarkers(
+  object = Endo,
+  test.use = "wilcox",
+  only.pos = TRUE,
+  logfc.threshold = 0.25,
+  min.pct = 0.1
+)
+
+all.markers <- markers %>%
+  dplyr::select(gene, everything()) %>%
+  subset(p_val < 0.05)
+
+# Print final marker list by cluster
+result <- all.markers %>%
+  group_by(cluster) %>%
+  summarise(genes = paste(gene, collapse = ",")) %>%
+  mutate(output = paste("cluster", cluster, ":", genes)) %>%
+  pull(output) %>%
+  paste(collapse = "\n")
+cat(result)
+
+# Assign final annotations
+Endo$annotation <- ""
+Endo$annotation[Endo$seurat_clusters == 0] <- "Veins"
+Endo$annotation[Endo$seurat_clusters == 1] <- "Arteries"
+Endo$annotation[Endo$seurat_clusters == 2 | Endo$seurat_clusters == 3] <- "Tip cells"
+Endo$annotation[Endo$seurat_clusters == 4] <- "Lymphatics"
+Endo$annotation[Endo$seurat_clusters == 5] <- "Capillaries"
+
+# -----------------------------
+# 5. SAVE FINAL OBJECT AND GENERATE PLOTS
+# -----------------------------
+
+# UMAP plot with custom colors
+Idents(Endo) <- Endo@meta.data$annotation
+color_plot <- c("#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd")
+names(color_plot) <- unique(Idents(Endo))
+
+p5 <- do_DimPlot(Endo, colors.use = color_plot, reduction = "umap", group.by = "annotation", label = FALSE)
+ggsave(plot = p5, filename = "~/UMAP.pdf", width = 10.47, height = 10.26)
+
+# Density + Nebulosa plots for key markers
+output_dir <- "~/marker/"
+dir.create(output_dir, showWarnings = FALSE)
+
+whiteBlue <- c('#ece7f2','#d0d1e6','#a6bddb','#74a9cf',
+               '#3690c0','#0570b0','#045a8d','#023858')
+
+genes <- c("ACKR1", "GJA5", "ESM1", "LYVE1", "CA4")
+
+for (gene in genes) {
+  p7 <- plot_density(Endo, features = gene, reduction = "umap") +
+    xlab("") + ylab("") + ggtitle(gene) +
+    theme_cowplot() +
+    theme(
+      axis.line = element_blank(),
+      axis.ticks = element_blank(),
+      axis.text = element_blank(),
+      legend.title = element_blank(),
+      plot.margin = unit(c(0, 0, 0, 0), "cm")
+    ) +
+    scale_color_gradientn(colours = whiteBlue)
+  
+  p8 <- do_NebulosaPlot(Endo, features = gene, reduction = "umap") +
+    scale_color_gradientn(colours = whiteBlue)
+  
+  combined_plot <- p7 | p8
+  ggsave(paste0(output_dir, gene, "_plot.pdf"), plot = combined_plot, width = 11.30, height = 6.45)
+}
+
+# Violin plots for marker expression
+DefaultAssay(Endo) <- "RNA"  # Ensure we're using normalized data for visualization
+my36colors <- c('#E59CC4', '#AB3282', '#23452F', '#BD956A', '#585658',
+                '#9FA3A8', '#E0D4CA', '#5F3D69', '#58A4C3', '#E4C755', '#F7F398',
+                '#AA9A59', '#E63863', '#E39A35', '#C1E6F3', '#6778AE', '#91D0BE', '#B53E2B',
+                '#712820', '#DCC1DD', '#CCE0F5', '#CCC9E6', '#625D9E', '#68A180', '#3A6963',
+                '#968175')
+
+Idents(Endo) <- Endo@meta.data$annotation
+VlnPlot(Endo, features = genes,
+        stacked = TRUE, pt.size = 0,
+        cols = my36colors,
+        direction = "horizontal") +
+  theme(axis.text.x = element_blank(),
+        axis.ticks.x = element_blank(),
+        axis.title = element_blank())
+
+# Save final Seurat object
+save(Endo, file = "~/Endo.Rdata")
+
+# Save top markers (assuming 'top_30' exists; if not, generate it)
+# top_30 <- all.markers %>% group_by(cluster) %>% top_n(30, avg_log2FC)
+# write.csv(top_30, "~/top_30.csv")
+
+####Figure 2####
+# =============================================================================
+# Monocle3 Pseudotime Trajectory Analysis for Endothelial Subtypes
+# Based on pre-annotated Seurat object 'Endo'
+# =============================================================================
+
+# -----------------------------
+# 1. INSTALL MONOCLE3 (Run once)
+# -----------------------------
+# Uncomment only if installing for the first time
+# if (!requireNamespace("BiocManager", quietly = TRUE))
+#   install.packages("BiocManager")
+# BiocManager::install(version = "3.14")
+#
+# BiocManager::install(c(
+#   'BiocGenerics', 'DelayedArray', 'DelayedMatrixStats',
+#   'limma', 'lme4', 'S4Vectors', 'SingleCellExperiment',
+#   'SummarizedExperiment', 'batchelor', 'Matrix.utils',
+#   'HDF5Array', 'terra', 'ggrastr'
+# ))
+#
+# install.packages("devtools")
+# devtools::install_github('cole-trapnell-lab/monocle3')
+
+# -----------------------------
+# 2. LOAD LIBRARIES
+# -----------------------------
+library(monocle3)
+library(Seurat)
+library(ggplot2)
+library(dplyr)
+
+# -----------------------------
+# 3. CONVERT SEURAT OBJECT TO CDS (CellDataSet)
+# -----------------------------
+# Input requirements for Monocle3:
+# - expression_matrix: genes × cells (raw counts)
+# - cell_metadata: per-cell annotations (e.g., cluster, tissue)
+# - gene_metadata: at minimum, gene_short_name
+
+expression_matrix <- as(as.matrix(Endo@assays$RNA@counts), "sparseMatrix")
+cell_metadata     <- Endo@meta.data
+gene_metadata     <- data.frame(gene_short_name = rownames(expression_matrix),
+                                row.names = rownames(expression_matrix))
+
+# Create CellDataSet object
+cds <- new_cell_data_set(
+  expression_matrix,
+  cell_metadata = cell_metadata,
+  gene_metadata = gene_metadata
+)
+
+# -----------------------------
+# 4. PREPROCESSING & DIMENSIONALITY REDUCTION (Monocle3 internal)
+# -----------------------------
+# Note: We will later replace Monocle's UMAP with Seurat's to preserve annotation consistency
+cds <- preprocess_cds(cds, num_dim = 100)  # PCA-based preprocessing
+# plot_pc_variance_explained(cds)  # Optional: inspect elbow point
+
+# Perform UMAP using Monocle3’s pipeline (will be overridden below)
+cds <- reduce_dimension(cds, reduction_method = "UMAP", preprocess_method = "PCA")
+
+# Cluster cells (optional for graph learning; not used for final annotation)
+cds <- cluster_cells(cds)
+
+# -----------------------------
+# 5. INTEGRATE SEURAT'S UMAP & ANNOTATIONS
+# -----------------------------
+# Reason: Monocle3’s clustering may differ from our biologically informed Seurat annotation.
+# We want the trajectory to reflect *our* cell type labels and spatial layout.
+
+# Extract Seurat UMAP coordinates
+seurat_umap <- Embeddings(Endo, reduction = "umap")
+
+# Ensure cell order matches between Seurat and CDS
+common_cells <- intersect(colnames(seurat_umap), colnames(cds))
+seurat_umap <- seurat_umap[common_cells, ]
+cds <- cds[, common_cells]  # Subset CDS to match
+
+# Replace Monocle3's UMAP with Seurat's
+reducedDims(cds)$UMAP <- seurat_umap
+colnames(reducedDims(cds)$UMAP) <- c("V1", "V2")  # Required column names
+
+# Verify alignment
+plot_cells(cds, color_cells_by = "annotation", 
+           cell_size = 0.8, group_label_size = 4)
+
+# -----------------------------
+# 6. LEARN TRAJECTORY GRAPH
+# -----------------------------
+# Learn a principal graph that captures major expression trends
+mycds <- learn_graph(
+  cds,
+  verbose = TRUE,
+  learn_graph_control = list(
+    minimal_branch_len = 20,          # Minimum branch length to retain (default: 10)
+    euclidean_distance_ratio = 10     # Controls merging of distant components (default: 10)
+  )
+)
+
+# Visualize trajectory colored by cell type
+plot_cells(mycds,
+           color_cells_by = "annotation",
+           label_groups_by_cluster = FALSE,
+           label_leaves = FALSE,
+           label_branch_points = FALSE,
+           cell_size = 0.8,
+           group_label_size = 4)
+
+# Visualize pseudotime progression
+plot_cells(mycds,
+           color_cells_by = "pseudotime",
+           label_leaves = TRUE,
+           label_branch_points = TRUE,
+           graph_label_size = 4)
+
+# -----------------------------
+# 7. DEFINE ROOT (STARTING POINT) & ORDER CELLS
+# -----------------------------
+# Strategy: Use biological knowledge to select root(s).
+# Here, we assume "Tip cells" represent progenitor-like states.
+
+# Option A: Interactive root selection (uncomment to use)
+# mycds_rooted <- order_cells(mycds)  # Click on UMAP to select root(s)
+
+# Option B: Programmatic root selection (recommended for reproducibility)
+# Identify cells belonging to "Tip cells"
+tip_cells <- which(mycds$annotation == "Tip cells")
+if (length(tip_cells) > 0) {
+  root_pr_nodes <- get_earliest_principal_node(mycds, tip_cells)
+  mycds_rooted <- order_cells(mycds, root_pr_nodes = root_pr_nodes)
+} else {
+  stop("No 'Tip cells' found for root selection.")
+}
+
+# Final pseudotime plots
+plot_cells(mycds_rooted,
+           color_cells_by = "pseudotime",
+           show_trajectory_graph = TRUE,
+           trajectory_graph_segment_size = 2,
+           cell_size = 1,
+           label_leaves = FALSE,
+           label_branch_points = FALSE)
+
+plot_cells(mycds_rooted,
+           color_cells_by = "annotation",
+           show_trajectory_graph = TRUE,
+           trajectory_graph_segment_size = 2,
+           cell_size = 1,
+           label_leaves = FALSE,
+           label_branch_points = FALSE)
+
+# =============================================================================
+# Slingshot Pseudotime Trajectory Analysis for Endothelial Subtypes
+# Input: Seurat object 'Endo' with UMAP and 'annotation' metadata
+# =============================================================================
+
+# -----------------------------
+# 1. LOAD LIBRARIES
+# -----------------------------
+library(Seurat)
+library(slingshot)
+library(tradeSeq)
+library(SingleCellExperiment)
+library(Matrix)
+library(dplyr)
+library(ggplot2)
+library(cowplot)
+library(fields)      # for image.plot()
+library(RColorBrewer)
+
+# -----------------------------
+# 2. CONVERT SEURAT → SINGLECELLEXPERIMENT
+# -----------------------------
+# Assumes 'Endo' is a Seurat object with:
+# - RNA assay containing counts
+# - UMAP reduction stored as "umap"
+# - Cell annotations in metadata column "annotation"
+
+sce <- as.SingleCellExperiment(Endo, assay = "RNA")
+
+# Ensure UMAP is available as reducedDim
+if (!"UMAP" %in% names(reducedDims(sce))) {
+  stop("UMAP reduction not found in Seurat object. Please run RunUMAP() first.")
+}
+
+# -----------------------------
+# 3. RUN SLINGSHOT
+# -----------------------------
+# Define trajectory starting point based on biology (e.g., "Veins")
+# You can omit start.clus if you want Slingshot to infer it automatically
+
+sce_slingshot <- slingshot(
+  sce,
+  reducedDim = "UMAP",
+  clusterLabels = sce$annotation,
+  start.clus = "Veins",     # ← change this to your root population
+  approx_points = 150       # number of points along the curve
+)
+
+# Optional: inspect the inferred lineage structure
+print(SlingshotDataSet(sce_slingshot))
+
+# -----------------------------
+# 4. DEFINE HELPER FUNCTION FOR COLOR MAPPING
+# -----------------------------
+cell_pal <- function(cell_vars, pal_fun = hcl.colors, ...) {
+  if (is.numeric(cell_vars)) {
+    pal <- pal_fun(100, ...)
+    return(pal[cut(cell_vars, breaks = 100, include.lowest = TRUE)])
+  } else {
+    categories <- sort(unique(cell_vars))
+    pal <- setNames(pal_fun(length(categories), ...), categories)
+    return(pal[cell_vars])
+  }
+}
+
+# -----------------------------
+# 5. PLOT TRAJECTORIES WITH PSEUDOTIME COLORING
+# -----------------------------
+# Get all pseudotime columns (e.g., slingPseudotime_1, slingPseudotime_2, ...)
+pseudotime_cols <- grep("^slingPseudotime_", colnames(colData(sce_slingshot)), value = TRUE)
+
+# Output directory
+output_dir <- "~/slingshot/"
+dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+
+# Loop over each lineage
+for (i in seq_along(pseudotime_cols)) {
+  pt_col <- pseudotime_cols[i]
+  lin_index <- i
+  
+  # Extract pseudotime values
+  pseudotime_vals <- colData(sce_slingshot)[[pt_col]]
+  
+  # Skip if all NA (no cells assigned to this lineage)
+  if (all(is.na(pseudotime_vals))) next
+  
+  # Define color range
+  pseudotime_range <- range(pseudotime_vals, na.rm = TRUE)
+  
+  # PDF output
+  pdf_file <- file.path(output_dir, paste0("slingshot_lineage_", lin_index, ".pdf"))
+  pdf(pdf_file, width = 8, height = 7)
+  
+  # Main scatter plot
+  plot(
+    reducedDims(sce_slingshot)$UMAP,
+    asp = 1,
+    pch = 16,
+    cex = 0.8,
+    xlab = "UMAP 1",
+    ylab = "UMAP 2",
+    col = cell_pal(pseudotime_vals, alpha = 0.6),
+    main = paste("Slingshot Lineage", lin_index)
+  )
+  
+  # Overlay trajectory curve
+  lines(SlingshotDataSet(sce_slingshot), linInd = lin_index, lwd = 2.5, col = "black")
+  
+  # Add colorbar (legend)
+  image.plot(
+    legend.only = TRUE,
+    zlim = pseudotime_range,
+    col = hcl.colors(100, alpha = 0.6),
+    legend.args = list(text = "Pseudotime", side = 4, line = 2.5, cex = 0.9),
+    horizontal = FALSE,
+    smallplot = c(0.88, 0.91, 0.25, 0.75)
+  )
+  
+  # Add trajectory label
+  legend("bottomright", legend = "Trajectory", lwd = 2.5, col = "black", bty = "n")
+  
+  dev.off()
+  cat("Saved:", pdf_file, "\n")
+}
+
+# -----------------------------
+# 6. OPTIONAL: EXPORT PSEUDOTIME VALUES
+# -----------------------------
+pseudotime_df <- data.frame(
+  cell = colnames(sce_slingshot),
+  annotation = sce_slingshot$annotation,
+  stringsAsFactors = FALSE
+)
+
+# Add all pseudotime columns
+for (col in pseudotime_cols) {
+  pseudotime_df[[col]] <- colData(sce_slingshot)[[col]]
+}
+
+write.csv(pseudotime_df, file.path(output_dir, "slingshot_pseudotime.csv"), row.names = FALSE)
+
+cat("✅ Slingshot analysis complete. Results saved to:", output_dir, "\n")
+####Figure3####
+# =============================================================================
+# LASSO-Cox Survival Model + Validation + Gene-level KM Analysis
+# Input: 
+#   - tcga_final: TCGA data frame with columns: ID, futime, fustat, gene_expr...
+#   - GSE14520: External validation cohort (same gene columns as selected by LASSO)
+# Output:
+#   - LASSO-selected genes & coefficients
+#   - Risk scores for train / internal test / external test sets
+#   - Risk plots, survival curves, ROC curves, and individual gene KM plots
+# =============================================================================
+
+# -----------------------------
+# 1. LOAD LIBRARIES
+# -----------------------------
+library(glmnet)      # For LASSO-Cox regression
+library(survival)    # For survival objects and log-rank test
+library(survminer)   # For Kaplan-Meier plots
+library(pheatmap)    # For risk heatmaps
+library(timeROC)     # For time-dependent ROC
+
+# -----------------------------
+# 2. SET OUTPUT DIRECTORY
+# -----------------------------
+output_dir <- "~/Fig_LASSO"
+dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+
+# -----------------------------
+# 3. SPLIT DATA INTO TRAIN / INTERNAL TEST
+# -----------------------------
+set.seed(123)  # For reproducibility
+n <- nrow(tcga_final)
+train_idx <- sort(sample(n, size = round(0.7 * n)))
+trainset <- tcga_final[train_idx, ]
+test_inner <- tcga_final[-train_idx, ]
+
+# -----------------------------
+# 4. FIT LASSO-COX MODEL ON TRAINING SET
+# -----------------------------
+# Extract expression matrix (assuming columns 3+ are gene expression)
+x_train <- as.matrix(trainset[, 3:ncol(trainset)])
+y_train <- Surv(trainset$futime, trainset$fustat)
+
+# Cross-validation to select lambda
+cv_fit <- cv.glmnet(
+  x = x_train,
+  y = y_train,
+  family = "cox",
+  nfolds = 10,
+  maxit = 10000
+)
+
+best_lambda <- cv_fit$lambda.min
+lasso_fit <- glmnet(
+  x = x_train,
+  y = y_train,
+  family = "cox",
+  lambda = best_lambda,
+  maxit = 10000
+)
+
+# Save CV plot
+pdf(file.path(output_dir, "LASSO_CV_plot.pdf"))
+plot(cv_fit)
+dev.off()
+
+# Extract non-zero coefficients
+coef_mat <- coef(lasso_fit)
+nonzero_idx <- which(coef_mat != 0)
+lasso_genes <- rownames(coef_mat)[nonzero_idx]
+gene_coef <- data.frame(
+  Gene = lasso_genes,
+  Coef = as.numeric(coef_mat[nonzero_idx]),
+  stringsAsFactors = FALSE
+)
+
+write.table(
+  gene_coef,
+  file.path(output_dir, "geneCoef.txt"),
+  sep = "\t", quote = FALSE, row.names = FALSE
+)
+
+cat("Selected LASSO genes:", paste(lasso_genes, collapse = ", "), "\n")
+
+# -----------------------------
+# 5. COMPUTE RISK SCORES
+# -----------------------------
+compute_risk_score <- function(data, genes, coefs, output_file) {
+  expr_mat <- as.matrix(data[, genes, drop = FALSE])
+  risk_score <- as.vector(expr_mat %*% coefs)
+  risk_group <- ifelse(risk_score > median(risk_score), "high", "low")
+  
+  out_df <- cbind(
+    id = rownames(data),
+    data[, c("futime", "fustat")],
+    expr_mat,
+    riskScore = risk_score,
+    risk = risk_group
+  )
+  
+  write.table(out_df, output_file, sep = "\t", quote = FALSE, row.names = FALSE)
+  return(out_df)
+}
+
+# Train set
+train_risk <- compute_risk_score(
+  trainset, lasso_genes, gene_coef$Coef,
+  file.path(output_dir, "Train_lasso_Risk.txt")
+)
+
+# Internal test set
+test_inner_risk <- compute_risk_score(
+  test_inner, lasso_genes, gene_coef$Coef,
+  file.path(output_dir, "Test_inner_lasso_Risk.txt")
+)
+
+# External test set (GSE14520 must contain the same lasso_genes)
+if (exists("GSE14520")) {
+  test_ext_risk <- compute_risk_score(
+    GSE14520, lasso_genes, gene_coef$Coef,
+    file[path(output_dir, "Testset_lasso_Risk.txt")]
+  )
+} else {
+  warning("GSE14520 not found; skipping external validation.")
+}
+
+# -----------------------------
+# 6. PLOT RISK PROFILE (SCORE, STATUS, HEATMAP)
+# -----------------------------
+plot_risk_profile <- function(input_file, output_subdir, workspace = output_dir) {
+  full_path <- file.path(workspace, input_file)
+  rt <- read.table(full_path, header = TRUE, sep = "\t", row.names = 1, check.names = FALSE)
+  rt <- rt[order(rt$riskScore), ]
+  
+  dir.create(file.path(workspace, output_subdir), showWarnings = FALSE)
+  out_dir <- file.path(workspace, output_subdir)
+  
+  # 6.1 Risk score plot
+  risk_vec <- rt$riskScore
+  risk_vec[risk_vec > 10] <- 10  # Cap extreme values
+  low_n <- sum(rt$risk == "low")
+  
+  pdf(file.path(out_dir, "Risk_Score.pdf"), width = 10, height = 6)
+  plot(
+    risk_vec, type = "p", pch = 20,
+    xlab = "Patients (increasing risk score)",
+    ylab = "Risk score",
+    col = c(rep("#003366", low_n), rep("#660033", nrow(rt) - low_n))
+  )
+  abline(h = median(rt$riskScore), v = low_n, lty = 2)
+  legend("topleft", c("High risk", "Low risk"), bty = "n", pch = 19,
+         col = c("#660033", "#003366"), cex = 1.2)
+  dev.off()
+  
+  # 6.2 Survival status plot
+  status_col <- ifelse(rt$fustat == 1, "#660033", "#003366")
+  pdf(file.path(out_dir, "Survival_Status.pdf"), width = 10, height = 6)
+  plot(
+    rt$futime, pch = 19,
+    xlab = "Patients (increasing risk score)",
+    ylab = "Survival time (years)",
+    col = status_col, cex = 0.8
+  )
+  legend("topleft", c("Dead", "Alive"), bty = "n", pch = 19,
+         col = c("#660033", "#003366"), cex = 1.2)
+  abline(v = low_n, lty = 2)
+  dev.off()
+  
+  # 6.3 Heatmap of LASSO genes
+  expr_data <- log2(rt[, lasso_genes] + 1)
+  annotation_df <- data.frame(risk = rt$risk, row.names = rownames(rt))
+  
+  pdf(file.path(out_dir, "Risk_Heatmap.pdf"), width = 10, height = 6)
+  pheatmap(
+    t(expr_data),
+    annotation_col = annotation_df,
+    cluster_cols = FALSE,
+    show_colnames = FALSE,
+    fontsize_row = 11,
+    fontsize_col = 3,
+    color = colorRampPalette(c("#003366", "#FFFFFF", "#660033"))(50)
+  )
+  dev.off()
+}
+
+# Apply to all cohorts
+plot_risk_profile("Train_lasso_Risk.txt", "Train")
+plot_risk_profile("Test_inner_lasso_Risk.txt", "Test_inner")
+if (exists("GSE14520")) {
+  plot_risk_profile("Testset_lasso_Risk.txt", "Testset")
+}
+
+# -----------------------------
+# 7. KAPLAN-MEIER SURVIVAL ANALYSIS
+# -----------------------------
+plot_km_survival <- function(input_file, output_subdir, workspace = output_dir) {
+  full_path <- file.path(workspace, input_file)
+  rt <- read.table(full_path, header = TRUE, sep = "\t")
+  rt$futime <- rt$futime * 12  # Convert to months
+  
+  # Log-rank test
+  surv_diff <- survdiff(Surv(futime, fustat) ～ risk, data = rt)
+  p_val <- signif(1 - pchisq(surv_diff$chisq, df = 1), digits = 4)
+  
+  fit <- survfit(Surv(futime, fustat) ～ risk, data = rt)
+  
+  km_plot <- ggsurvplot(
+    fit,
+    data = rt,
+    pval = format(p_val, scientific = TRUE),
+    conf.int = TRUE,
+    legend.title = "Risk",
+    legend.labs = c("High risk", "Low risk"),
+    palette = c("#660033", "#003366"),
+    xlab = "Time (months)",
+    break.time.by = 12,
+    risk.table = TRUE,
+    risk.table.height = 0.25,
+    risk.table.fontsize = 5,
+    risk.table.col = "strata",
+    risk.table.title = "",
+    xlim = c(0, 60),
+    ggtheme = theme_bw() +
+      theme(panel.grid.major = element_blank(), panel.grid.minor = element_blank())
+  )
+  
+  dir.create(file.path(workspace, output_subdir), showWarnings = FALSE)
+  pdf(file.path(workspace, output_subdir, "KM_Survival.pdf"), width = 7, height = 7)
+  print(km_plot)
+  dev.off()
+}
+
+plot_km_survival("Train_lasso_Risk.txt", "Train")
+plot_km_survival("Test_inner_lasso_Risk.txt", "Test_inner")
+if (exists("GSE14520")) {
+  plot_km_survival("Testset_lasso_Risk.txt", "Testset")
+}
+
+# -----------------------------
+# 8. TIME-DEPENDENT ROC ANALYSIS
+# -----------------------------
+plot_time_roc <- function(input_file, output_subdir, workspace = output_dir) {
+  full_path <- file.path(workspace, input_file)
+  rt <- read.table(full_path, header = TRUE, sep = "\t", row.names = 1)
+  rt <- rt[, c("futime", "fustat", "riskScore")]
+  
+  roc_obj <- timeROC(
+    T = rt$futime,
+    delta = rt$fustat,
+    marker = rt$riskScore,
+    cause = 1,
+    weighting = "marginal",
+    times = c(12, 24, 36),  # 1, 2, 3 years in months
+    ROC = TRUE
+  )
+  
+  dir.create(file.path(workspace, output_subdir), showWarnings = FALSE)
+  pdf(file.path(workspace, output_subdir, "ROC_Curves.pdf"), width = 5, height = 5)
+  colors <- c("#FF9900", "#003366", "#660033")
+  plot(roc_obj, time = 12, col = colors[1], lwd = 2, title = FALSE)
+  plot(roc_obj, time = 24, col = colors[2], lwd = 2, add = TRUE)
+  plot(roc_obj, time = 36, col = colors[3], lwd = 2, add = TRUE)
+  legend(
+    "bottomright",
+    legend = c(
+      sprintf("AUC at 1 year: %.3f", roc_obj$AUC[1]),
+      sprintf("AUC at 2 years: %.3f", roc_obj$AUC[2]),
+      sprintf("AUC at 3 years: %.3f", roc_obj$AUC[3])
+    ),
+    col = colors, lwd = 2, bty = "n"
+  )
+  dev.off()
+}
+
+plot_time_roc("Train_lasso_Risk.txt", "Train")
+plot_time_roc("Test_inner_lasso_Risk.txt", "Test_inner")
+if (exists("GSE14520")) {
+  plot_time_roc("Testset_lasso_Risk.txt", "Testset")
+}
+####Figure 4####
+# =============================================================================
+# Immune Infiltration Analysis: ssGSEA + IBOR/TME Heatmap
+# Input:
+#   - Risk groups from LASSO-Cox model (Train_lasso_Risk.txt, Test_inner_lasso_Risk.txt)
+#   - ssGSEA scores (~/.../ssGSEA.result.txtx
+#   - TME immune scores (tme.score.RDATA)
+# Output:
+#   - Boxplots of immune scores by risk group (ssGSEA)
+#   - Annotated heatmap of multiple immune deconvolution methods (IBOR/TME)
+# =============================================================================
+
+# -----------------------------
+# 1. LOAD LIBRARIES
+# -----------------------------
+library(reshape2)
+library(tidyverse)
+library(pheatmap)
+library(RColorBrewer)
+
+# -----------------------------
+# 2. DEFINE PATHS
+# -----------------------------
+risk_dir <- "~/Fig_LASSO"
+immune_out_dir <- "~/immune"
+ssgsea_file <- "~/ssGSEA.result.txt"
+tme_rdata <- "~/tme.score.RDATA"
+
+dir.create(immune_out_dir, recursive = TRUE, showWarnings = FALSE)
+
+# -----------------------------
+# 3. LOAD RISK GROUPS (TRAIN + INTERNAL TEST)
+# -----------------------------
+train_risk <- read.table(file.path(risk_dir, "Train_lasso_Risk.txt"), header = TRUE, sep = "\t")
+test_risk  <- read.table(file.path(risk_dir, "Test_inner_lasso_Risk.txt"), header = TRUE, sep = "\t")
+
+merged_risk <- rbind(train_risk, test_risk)
+cluster_df <- merged_risk %>%
+  select(id, risk) %>%
+  column_to_rownames("id")
+
+# -----------------------------
+# PART A: ssGSEA BOX PLOTS
+# -----------------------------
+
+# Load and transpose ssGSEA results
+ssgsea <- read.table(ssgsea_file, sep = "\t", header = TRUE, row.names = 1)
+ssgsea_t <- t(ssgsea)
+
+# Standardize sample names (replace '.' with '-')
+rownames(ssgsea_t) <- gsub("\\.", "-", rownames(ssgsea_t))
+
+# Match samples between risk and ssGSEA
+common_samples <- intersect(rownames(ssgsea_t), rownames(cluster_df))
+ssgsea_matched <- ssgsea_t[common_samples, , drop = FALSE]
+cluster_matched <- cluster_df[common_samples, , drop = FALSE]
+
+# Combine and melt for ggplot
+score_cluster <- cbind(ssgsea_matched, cluster = cluster_matched$risk)
+ssgsea_long <- score_cluster %>%
+  as.data.frame() %>%
+  rownames_to_column("sample") %>%
+  pivot_longer(
+    cols = -c(sample, cluster),
+    names_to = "Immune",
+    values_to = "Fraction"
+  ) %>%
+  mutate(Immune = str_replace_all(Immune, "na", ""))
+
+# Define colors
+bioCol <- c("#0066FF","#FF9900","#FF0000","#6E568C","#7CC767",
+            "#223D6C","#D20A13","#FFD121","#088247","#11AA4D")
+n_groups <- length(unique(ssgsea_long$cluster))
+plot_colors <- bioCol[1:n_groups]
+
+# Create boxplot with significance
+p_ssgsea <- ggplot(ssgsea_long, aes(x = Immune, y = Fraction, fill = cluster)) +
+  geom_boxplot(alpha = 0.7, outlier.alpha = 0.5) +
+  scale_fill_manual(values = plot_colors) +
+  stat_compare_means(
+    aes(group = cluster),
+    method = "wilcox.test",
+    symnum.args = list(cutpoints = c(0, 0.001, 0.01, 0.05, 1),
+                       symbols = c("***", "**", "*", "ns")),
+    label = "p.signif"
+  ) +
+  theme_bw() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    panel.grid = element_blank()
+  ) +
+  labs(
+    x = "",
+    y = "Immune Infiltration Score",
+    fill = "Risk Group"
+  )
+
+# Save
+ggsave(
+  file.path(immune_out_dir, "boxplot_ssGSEA.pdf"),
+  plot = p_ssgsea,
+  width = 12, height = 8, dpi = 300
+)
+
+# -----------------------------
+# PART B: TME / IBOR IMMUNE HEATMAP
+# -----------------------------
+
+# Load TME scores
+load(tme_rdata)  # loads 'tme_combine'
+tme_combine <- as.data.frame(tme_combine)
+
+# Remove metadata columns (P-value, Correlation, RMSE from CIBERSORT)
+tme_combine <- tme_combine[, !grepl("CIBERSORT", colnames(tme_combine))]
+
+# Clean: remove columns with all NA
+tme_combine <- tme_combine[, colSums(is.na(tme_combine)) == 0]
+
+# Set rownames to ID
+rownames(tme_combine) <- tme_combine$ID
+tme_combine$ID <- NULL
+
+# Extract method name from column names (e.g., "CD8_T_Cells_CIBERSORT" → "CIBERSORT")
+method_info <- data.frame(
+  ID = colnames(tme_combine),
+  Method = sapply(strsplit(colnames(tme_combine), "_"), tail, n = 1),
+  stringsAsFactors = FALSE
+)
+
+# Transpose for sample-by-feature format
+tme_t <- as.data.frame(t(tme_combine))
+
+# Match with risk groups
+common_ids <- intersect(colnames(tme_t), rownames(cluster_df))
+tme_matched <- tme_t[, common_ids, drop = FALSE]
+risk_matched <- cluster_df[common_ids, , drop = FALSE]
+
+# Reorder samples by risk group (low → high)
+sample_order <- rownames(risk_matched)[order(risk_matched$risk)]
+
+# Prepare annotation for columns (samples)
+ann_col <- data.frame(
+  cluster = risk_matched$risk,
+  row.names = rownames(risk_matched),
+  stringsAsFactors = FALSE
+)
+
+# Prepare annotation for rows (immune features)
+ann_row <- data.frame(
+  Method = factor(method_info$Method[match(rownames(tme_matched), method_info$ID)],
+                  levels = unique(method_info$Method)),
+  row.names = rownames(tme_matched),
+  stringsAsFactors = FALSE
+)
+
+# Add significance stars to row names
+sample_type <- ann_col[rownames(tme_matched), "cluster"]
+sig_labels <- character(nrow(tme_matched))
+
+if (length(unique(sample_type)) == 2) {
+  for (i in seq_len(nrow(tme_matched))) {
+    test_res <- wilcox.test(tme_matched[i, ] ～ sample_type)
+    p <- test_res$p.value
+    sig <- ifelse(p < 0.001, "***",
+           ifelse(p < 0.01,  "**",
+           ifelse(p < 0.05, "*", "")))
+    sig_labels[i] <- paste0(rownames(tme_matched)[i], sig)
+  }
+} else {
+  for (i in seq_len(nrow(tme_matched))) {
+    test_res <- kruskal.test(tme_matched[i, ] ～ sample_type)
+    p <- test_res$p.value
+    sig <- ifelse(p < 0.001, "***",
+           ifelse(p < 0.01,  "**",
+           ifelse(p < 0.05, "*", "")))
+    sig_labels[i] <- paste0(rownames(tme_matched)[i], sig)
+  }
+}
+
+# Update row names with significance
+rownames(tme_matched) <- sig_labels
+
+# Standardize data (z-score per feature)
+standardize_matrix <- function(mat, halfwidth = 2) {
+  mat_t <- t(scale(t(mat), center = TRUE, scale = TRUE))
+  mat_t[mat_t > halfwidth] <- halfwidth
+  mat_t[mat_t < -halfwidth] <- -halfwidth
+  return(mat_t)
+}
+
+# Replace zeros to avoid log issues (not used here, but safe)
+tme_matched[tme_matched == 0] <- .Machine$double.eps
+
+plot_mat <- standardize_matrix(as.matrix(tme_matched))
+
+# Define colors
+method_levels <- levels(ann_row$Method)
+n_methods <- length(method_levels)
+method_colors <- brewer.pal(n = max(3, n_methods), name = "Paired")[1:n_methods]
+names(method_colors) <- method_levels
+
+ann_colors <- list(
+  Method = method_colors,
+  cluster = c(high = "red", low = "blue")
+)
+
+# Row gaps: split by immune method
+row_gaps <- cumsum(table(ann_row$Method))[-length(table(ann_row$Method))]
+
+# Plot heatmap
+pheatmap(
+  mat = plot_mat[, sample_order],
+  cluster_rows = FALSE,
+  cluster_cols = FALSE,
+  show_rownames = TRUE,
+  show_colnames = FALSE,
+  annotation_row = ann_row,
+  annotation_col = ann_col[sample_order, , drop = FALSE],
+  annotation_colors = ann_colors,
+  gaps_row = row_gaps,
+  color = colorRampPalette(c(rep("purple", 5), "white", rep("orange", 5)))(100),
+  border_color = NA,
+  cellwidth = 2,
+  cellheight = 12,
+  filename = file.path(immune_out_dir, "immune_heatmap_by_pheatmap_score.pdf")
+)
+
+cat("✅ Immune infiltration analysis completed.\n")
+####Figure 5####
+# =============================================================================
+# Drug Sensitivity Prediction using oncoPredict
+# Input:
+#   - TCGA tumor expression (TPM, log2(TPM+1))
+#   - GDSC2 or CTRP2 reference drug response & expression data
+#   - LASSO-derived risk groups
+# Output:
+#   - Predicted IC50 for all drugs
+#   - Boxplots for key chemotherapeutics (e.g., Oxaliplatin, 5-FU, Irinotecan)
+# =============================================================================
+
+# -----------------------------
+# 1. LOAD LIBRARIES
+# -----------------------------
+library(limma)
+library(oncoPredict)
+library(tidyverse)
+library(data.table)
+library(rstatix)
+library(ggpubr)
+
+# -----------------------------
+# 2. SET PATHS & SEED
+# -----------------------------
+set.seed(123)
+drug_out_dir <- "~/TIDE+oncopredict"
+dir.create(drug_out_dir, recursive = TRUE, showWarnings = FALSE)
+
+# -----------------------------
+# 3. LOAD AND PREPARE TCGA EXPRESSION DATA
+# -----------------------------
+load("~/tcga_tumor.Rdata")  # tcga: samples x genes
+
+# Remove first two columns (likely ID and type), transpose to genes x samples
+tcga_expr <- tcga[, -c(1, 2)] %>%
+  t() %>%
+  as.data.frame()
+
+# Log-transform if not already (TPM → log2(TPM + 1))
+testExprData <- log2(as.matrix(tcga_expr) + 1)
+dimnames(testExprData) <- list(rownames(tcga_expr), colnames(tcga_expr))  # genes x samples
+
+# -----------------------------
+# 4. LOAD REFERENCE DRUG DATASETS (GDSC2 recommended over CTRP2 for solid tumors)
+# -----------------------------
+# ⚠️ Only use ONE reference panel at a time! Uncomment the one you want.
+
+# Option A: GDSC2 (RMA normalized, log2-transformed)
+trainingExprData <- readRDS("~/GDSC2_Expr (RMA Normalized and Log Transformed).rds")
+trainingPtype    <- readRDS("~/GDSC2_Res.rds")
+
+# Option B: CTRP2 (TPM, NOT log-transformed) — would need log2(TPM+1)
+# trainingExprData <- readRDS("~/CTRP2_Expr (TPM, not log transformed).rds")
+# trainingExprData <- log2(trainingExprData + 1)
+# trainingPtype    <- readRDS("~/CTRP2_Res.rds")
+
+# -----------------------------
+# 5. RUN oncoPredict::calcPhenotype
+# -----------------------------
+cat("🚀 Running calcPhenotype...\n")
+calcPhenotype(
+  trainingExprData = trainingExprData,
+  trainingPtype = trainingPtype,
+  testExprData = testExprData,
+  batchCorrect = "eb",
+  powerTransformPhenotype = TRUE,
+  removeLowVaryingGenes = 0.2,
+  removeLowVaringGenesFrom = "homogenizeData",
+  minNumSamples = 20,
+  selection = 1,
+  printOutput = TRUE,
+  pcr = FALSE,
+  report_pc = FALSE,
+  cc = FALSE,
+  rsq = FALSE,
+  percent = 80
+)
+
+# -----------------------------
+# 6. LOAD PREDICTED DRUG RESPONSES
+# -----------------------------
+pred_drugs <- read.csv("./calcPhenotype_Output/DrugPredictions.csv", row.names = 1)
+# Each row = sample (TCGA ID), each column = predicted IC50 for a drug
+
+# -----------------------------
+# 7. MERGE WITH RISK GROUPS
+# -----------------------------
+risk_groups <- fread("~/Train_lasso_Risk.txt") %>%
+  select(id, risk)  # assumes 'risk' is "high"/"low"
+
+# Match samples
+merged <- inner_join(
+  pred_drugs %>% rownames_to_column("id"),
+  risk_groups,
+  by = "id"
+) %>%
+  column_to_rownames("id")
+
+# Convert to long format for analysis
+drug_long <- merged %>%
+  pivot_longer(
+    cols = -risk,
+    names_to = "drug",
+    values_to = "IC50"
+  )
+
+# -----------------------------
+# 8. STATISTICAL TEST: Wilcoxon by risk group
+# -----------------------------
+sig_drugs <- drug_long %>%
+  group_by(drug) %>%
+  wilcox_test(IC50 ～ risk, detailed = TRUE) %>%
+  filter(p < 0.05)
+
+write.csv(sig_drugs, file.path(drug_out_dir, "significant_drugs_wilcox.csv"), row.names = FALSE)
+
+# -----------------------------
+# 9. PLOT KEY CHEMOTHERAPEUTICS
+# -----------------------------
+# Define key drugs of interest (from GDSC/CTRP)
+key_drugs <- c(
+  "Oxaliplatin_1089",      # 奥沙利铂
+  "Oxaliplatin_1806",      # 奥沙利铂 (another batch?)
+  "X5.Fluorouracil_1073",  # 氟尿嘧啶 (5-FU)
+  "Irinotecan_1088"        # 伊立替康
+)
+
+# Filter data for plotting
+plot_data <- merged %>%
+  select(all_of(key_drugs), risk) %>%
+  pivot_longer(
+    cols = all_of(key_drugs),
+    names_to = "drug",
+    values_to = "IC50"
+  ) %>%
+  mutate(
+    drug_label = case_when(
+      drug == "Oxaliplatin_1089" ～ "Oxaliplatin",
+      drug == "Oxaliplatin_1806" ～ "Oxaliplatin (alt)",
+      drug == "X5.Fluorouracil_1073" ～ "5-Fluorouracil",
+      drug == "Irinotecan_1088" ～ "Irinotecan",
+      TRUE ～ drug
+    )
+  )
+
+# Custom color palette
+risk_colors <- c("high" = "#D20A13", "low" = "#0066FF")
+
+# Create individual plots
+plots <- lapply(unique(plot_data$drug_label), function(d) {
+  df_plot <- plot_data %>% filter(drug_label == d)
+  
+  p <- ggplot(df_plot, aes(x = risk, y = IC50, fill = risk)) +
+    geom_boxplot(width = 0.5, outlier.shape = NA, alpha = 0.7) +
+    geom_jitter(width = 0.2, size = 1.2, alpha = 0.6) +
+    scale_fill_manual(values = risk_colors) +
+    stat_compare_means(
+      method = "wilcox.test",
+      label = "p.format",
+      label.y = max(df_plot$IC50, na.rm = TRUE) * 1.05
+    ) +
+    labs(
+      title = d,
+      x = "Risk Group",
+      y = "Predicted IC50 (log μM)",
+      fill = "Risk"
+    ) +
+    theme_classic(base_size = 12) +
+    theme(legend.position = "none")
+  
+  return(p)
+})
+
+# Combine into one figure (optional)
+combined_plot <- ggarrange(plotlist = plots, ncol = 2, nrow = 2)
+
+# Save individual and combined
+ggsave(
+  filename = file.path(drug_out_dir, "chemotherapy_IC50_by_risk.pdf"),
+  plot = combined_plot,
+  width = 10, height = 8, dpi = 300
+)
+
+# Also save individual plots
+for (i in seq_along(plots)) {
+  ggsave(
+    filename = file.path(drug_out_dir, paste0(names(plots)[i], "_IC50.pdf")),
+    plot = plots[[i]],
+    width = 4, height = 4, dpi = 300
+  )
+}
+
+cat("✅ Drug sensitivity analysis completed!\n")
